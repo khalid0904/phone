@@ -12,4 +12,4 @@
 - من واتساب تُقرأ رسائل أرقام الملاك فقط، ولا تُحفظ.
 - الربط عبر [whatsmeow](https://github.com/tulir/whatsmeow)، وهو غير رسمي وقد يُحظر الرقم.
 
-البناء: `./build-wabridge.sh` ثم `gradle assembleDebug`. مفتاح التوقيع في أسرار المستودع (`SIGNING_KEY`، `SIGNING_PASSWORD`).
+البناء: `./build-wabridge.sh` ثم `gradle assembleDebug`. مفتاح التوقيع في أسرار المستودع (`SIGNING_KEY`).

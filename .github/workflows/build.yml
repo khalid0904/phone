@@ -29,7 +29,6 @@ jobs:
       - name: Build
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           if [ -n "$SIGNING_KEY" ]; then
             export SIGNING_KEY_FILE="$RUNNER_TEMP/key.p12"

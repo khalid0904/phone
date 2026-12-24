@@ -21,9 +21,9 @@ android {
     if (key) signingConfigs {
         debug {
             storeFile file(key)
-            storePassword System.getenv('SIGNING_PASSWORD')
+            storePassword 'callwatch' // the file itself is the secret
             keyAlias 'callwatch'
-            keyPassword System.getenv('SIGNING_PASSWORD')
+            keyPassword 'callwatch' // the file itself is the secret
         }
     }
     compileOptions {
