@@ -28,7 +28,7 @@ fun formatClock(minutes: Int): String = "%d:%02d".format(java.util.Locale.US, mi
 fun LocalDateTime.arabicClock(): String =
     "%d:%02d %s".format(java.util.Locale.US, (hour + 11) % 12 + 1, minute, if (hour < 12) "ص" else "م")
 
-/** Minutes of the day. An end at or before the start belongs to the next day. */
+/** Minutes of the day. An end at or before the start belongs to the next day; the same time is a whole day. */
 data class Period(val start: Int, val end: Int) {
     val length get() = if (end > start) end - start else end - start + 1440
 }
@@ -42,7 +42,7 @@ data class Hours(val periods: List<Period> = emptyList(), val restDays: Set<Int>
         val s = periods.sortedBy { it.start }
         return s.isNotEmpty() && restDays.size < 7 && s.indices.all { i ->
             val next = if (i + 1 < s.size) s[i + 1].start else s[0].start + 1440
-            s[i].start != s[i].end && s[i].start + s[i].length <= next
+            (s.size == 1 || s[i].start != s[i].end) && s[i].start + s[i].length <= next
         }
     }
 
@@ -64,6 +64,8 @@ data class Hours(val periods: List<Period> = emptyList(), val restDays: Set<Int>
     /** The work day of a call that was kept under these hours or, before they changed, under other ones. */
     fun dayOf(time: LocalDateTime): LocalDate = shiftAt(time)?.date ?: time.minusHours(5).toLocalDate()
 
+    val allDay get() = periods.size == 1 && periods[0].length == 1440
+
     fun encode() = periods.joinToString(",") { "${it.start}-${it.end}" } + ";" + restDays.sorted().joinToString(",")
 
     companion object {
@@ -71,6 +73,13 @@ data class Hours(val periods: List<Period> = emptyList(), val restDays: Set<Int>
             text.substringBefore(';').split(',').filter { it.isNotEmpty() }.map { Period(it.substringBefore('-').toInt(), it.substringAfter('-').toInt()) },
             text.substringAfter(';', "").split(',').filter { it.isNotEmpty() }.map { it.toInt() }.toSet())
     }
+}
+
+/** When the report about a day that is over at [end] goes out: [delay] minutes later, or the next time the clock shows [at]. */
+fun reportTime(end: LocalDateTime, at: Int?, delay: Int): LocalDateTime {
+    if (at == null) return end.plusMinutes(delay.toLong())
+    val same = end.toLocalDate().atStartOfDay().plusMinutes(at.toLong())
+    return if (same >= end) same else same.plusDays(1)
 }
 
 /** A Saudi number as people type it, or any international one, as WhatsApp wants it. */

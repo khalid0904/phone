@@ -56,6 +56,8 @@ class MainActivity : ComponentActivity() {
         wake()
     }
 
+    private fun open(action: String, address: String) = try { startActivity(Intent(action, Uri.parse(address))) } catch (e: android.content.ActivityNotFoundException) { }
+
     @Composable
     private fun Part(title: String, content: @Composable ColumnScope.() -> Unit) = Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) { Text(title, fontWeight = FontWeight.Bold); content() }
@@ -107,7 +109,7 @@ class MainActivity : ComponentActivity() {
                 Text("يعرض عدد المكالمات على الشاشة الرئيسية، ويساعد التطبيق يبقى شغّالاً بعد إعادة التشغيل.")
                 Button({ widgets.requestPinAppWidget(ComponentName(this@MainActivity, CallsWidget::class.java), null, null) }) { Text("إضافة الويدجت للشاشة") }
             }
-            Text("يُقرأ رقم المكالمة ووقتها ومدتها ونوعها فقط، في دوام المحل. لا يُسجل الصوت ولا تُقرأ جهات الاتصال. ومن واتساب تُقرأ رسائل أرقام الملاك فقط، ولا تُحفظ.",
+            Text("يُقرأ رقم المكالمة ووقتها ومدتها ونوعها فقط، في دوام المحل. ومعها الاسم إذا كان محفوظاً في الجوال. لا يُسجل الصوت. ومن واتساب تُقرأ رسائل أرقام الملاك فقط، ولا تُحفظ.",
                 style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -118,18 +120,32 @@ class MainActivity : ComponentActivity() {
         val report by produceState<DayReport?>(null, round) { value = withContext(Dispatchers.IO) { Monitor.day(Monitor.today()) } }
         val r = report ?: return
         var all by remember { mutableStateOf(false) }
+        var naming by remember { mutableStateOf<Call?>(null) }
         Part("مكالمات ${r.date}") {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
                 Count("تم الرد", r.answered.size, Color(0xFF1B7F3B))
                 Count("لم يُرد", r.unanswered.size, Color(0xFFC62828))
                 Count("تمت المعاودة", r.calledBack, Color(0xFF1565C0))
             }
-            val missed = r.unanswered.reversed()
-            (if (all) missed else missed.take(5)).forEach { c ->
-                val back = r.callBack(c)
-                Text("❌ ${c.at.arabicClock()}  ${c.shownNumber}" + if (back == null) "" else "  ↩️ ${back.at.arabicClock()}")
+            val missed = remember(r) { pending(r) }
+            Text(if (missed.isEmpty()) "لا توجد مكالمات تحتاج معاودة" else "تحتاج معاودة اتصال (${missed.size})", fontWeight = FontWeight.Bold)
+            (if (all) missed else missed.take(5)).forEach { calls ->
+                val c = calls.maxBy { it.time }
+                HorizontalDivider()
+                Text("❌ ${c.at.arabicClock()}  ${c.who}" + if (calls.size > 1) "  (${calls.size} مرات)" else "")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton({ open(Intent.ACTION_DIAL, "tel:${c.number}") }) { Text("اتصال") }
+                    TextButton({ naming = c }) { Text(if (c.name.isEmpty()) "حفظ اسم" else "تغيير الاسم") }
+                    truecallerPage(c.number)?.let { page -> TextButton({ open(Intent.ACTION_VIEW, page) }) { Text("تروكولر") } }
+                }
             }
             if (missed.size > 5) TextButton({ all = !all }) { Text(if (all) "عرض أقل" else "عرض الكل (${missed.size})") }
+        }
+        naming?.let { c ->
+            var name by remember(c) { mutableStateOf(c.name) }
+            AlertDialog({ naming = null }, { TextButton({ Monitor.rename(c.number, name.trim()); naming = null }, enabled = name.isNotBlank()) { Text("حفظ") } },
+                dismissButton = { TextButton({ naming = null }) { Text("إلغاء") } }, title = { Text(c.shownNumber) },
+                text = { OutlinedTextField(name, { name = it.take(60) }, label = { Text("الاسم") }, singleLine = true) })
         }
     }
 
@@ -153,7 +169,14 @@ class MainActivity : ComponentActivity() {
     private fun ShopHours(saved: Hours?) = Part("2. دوام المحل") {
         val periods = remember { (saved?.periods ?: listOf(Period(16 * 60, 2 * 60))).map { formatClock(it.start) to formatClock(it.end) }.toMutableStateList() }
         var rest by remember { mutableStateOf(saved?.restDays.orEmpty()) }
-        Text("بنظام 24 ساعة. مثلاً من 16:00 إلى 2:00")
+        var allDay by remember { mutableStateOf(saved?.allDay == true) }
+        var begin by remember { mutableStateOf(if (saved?.allDay == true) formatClock(saved.periods[0].start) else "6:00") }
+        Toggle("المحل يعمل 24 ساعة", allDay) { allDay = it }
+        if (allDay) {
+            Field("يبدأ يوم العمل الساعة", begin, Modifier.fillMaxWidth(), parseClock(begin) == null) { begin = it }
+            Text("تقرير كل يوم يشمل 24 ساعة من هذا الوقت.")
+        } else {
+        Text("اكتب الوقت بنظام 24 ساعة. مثلاً من 16:00 إلى 2:00")
         periods.forEachIndexed { i, (a, b) ->
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Field("من", a, Modifier.weight(1f), parseClock(a) == null) { periods[i] = it to b }
@@ -162,12 +185,14 @@ class MainActivity : ComponentActivity() {
             }
         }
         TextButton({ periods.add("10:00" to "14:00") }) { Text("إضافة فترة ثانية") }
+        }
         Text("أيام الإغلاق")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for ((n, name) in listOf(6 to "السبت", 7 to "الأحد", 1 to "الإثنين", 2 to "الثلاثاء", 3 to "الأربعاء", 4 to "الخميس", 5 to "الجمعة"))
                 FilterChip(n in rest, { rest = if (n in rest) rest - n else rest + n }, { Text(name) })
         }
-        val typed = periods.map { (a, b) -> parseClock(a)?.let { s -> parseClock(b)?.let { e -> Period(s, e) } } }
+        val typed = if (allDay) listOf(parseClock(begin)?.let { Period(it, it) })
+        else periods.map { (a, b) -> parseClock(a)?.let { s -> parseClock(b)?.let { e -> Period(s, e).takeIf { s != e } } } }
         val new = if (null in typed) null else Hours(typed.filterNotNull(), rest).takeIf { it.isValid() }
         fun save(all: Boolean) { Monitor.setHours(new!!, all); refresh++; KeepAlive.schedule(this@MainActivity); WatchService.start(this@MainActivity) }
         if (new == null) Text("تأكد من الأوقات، ومن عدم تداخل الفترات", color = MaterialTheme.colorScheme.error)
@@ -265,9 +290,19 @@ class MainActivity : ComponentActivity() {
         val s = Monitor.settings
         var version by remember { mutableIntStateOf(0) }
         key(version) {
-            Text("اكتب للرقم المرتبط: «تقرير»، أو «تقرير أمس»، أو «تقرير الشهر»، أو «تقرير الشهر الماضي»، أو «تقرير 20/12».")
-            Toggle("تقرير يومي تلقائي بعد نهاية الدوام", s.report) { s.report = it; version++ }
-            if (s.report) Number("بعد نهاية الدوام بكم دقيقة", s.reportDelay, 1..600) { s.reportDelay = it; version++; Monitor.now() }
+            Text("اكتب للرقم المرتبط «الأوامر» لترى كل ما يمكن طلبه، مثل: تقرير، فائتة، الذروة، العملاء، مقارنة.")
+            Toggle("تقرير يومي تلقائي", s.report) { s.report = it; version++ }
+            if (s.report) Toggle("في وقت محدد", s.reportAt != null) { s.reportAt = if (it) 9 * 60 else null; version++; Monitor.now() }
+            s.reportAt?.takeIf { s.report }?.let { at ->
+                var text by remember { mutableStateOf(formatClock(at)) }
+                val time = parseClock(text)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Field("وقت التقرير، مثل 9:00 أو 21:00", text, Modifier.weight(1f), time == null) { text = it }
+                    Button({ s.reportAt = time; version++; Monitor.now() }, enabled = time != null && time != at) { Text("حفظ") }
+                }
+                Text("يصل تقرير آخر يوم عمل انتهى قبل هذا الوقت.")
+            }
+            if (s.report && s.reportAt == null) Number("بعد نهاية الدوام بكم دقيقة", s.reportDelay, 1..600) { s.reportDelay = it; version++; Monitor.now() }
             Toggle("تنبيه عند مكالمات متتالية بدون رد", s.alerts) { s.alerts = it; version++ }
             if (s.alerts) Number("عدد المكالمات المتتالية", s.streak, 2..20) { s.streak = it; version++ }
             Toggle("رد فوري. يستهلك بطارية أكثر، وبدونه قد يتأخر الرد والجوال مقفل", s.instant) { s.instant = it; version++; if (s.active) WatchService.start(this@MainActivity) }

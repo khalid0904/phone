@@ -47,7 +47,8 @@ object Monitor {
     fun init(app: Context) {
         context = app.applicationContext
         settings = Settings(context)
-        dao = Room.databaseBuilder(context, CallsDb::class.java, "calls.db").build().dao()
+        dao = Room.databaseBuilder(context, CallsDb::class.java, "calls.db").addMigrations(CallsDb.FROM_1).build().dao()
+        settings.readAgainOnce()
         whatsapp = WhatsApp(context, { settings.owners }, { m -> onWork { answer(m) } }, { reason ->
             skipped.value = clock() + when (reason) {
                 "stranger" -> "، من رقم غير موجود في أرقام الملاك"
@@ -114,23 +115,44 @@ object Monitor {
         val now = System.currentTimeMillis()
         val from = maxOf(now - KEEP, settings.hoursSince, settings.collected - 2 * DAY)
         val rows = mutableListOf<CallRow>()
-        val columns = arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.TYPE)
+        val names = mutableMapOf<String, String>()
+        val columns = arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.TYPE, CallLog.Calls.CACHED_NAME)
         val cursor = context.contentResolver.query(CallLog.Calls.CONTENT_URI, columns, "${CallLog.Calls.DATE} >= ?", arrayOf("$from"), "${CallLog.Calls.DATE} ASC") ?: return
         cursor.use { c ->
             while (c.moveToNext()) {
                 val kind = Call.classify(c.getInt(3), c.getLong(2)) ?: continue
                 if (hours.shiftAt(riyadh(c.getLong(1))) == null) continue
-                rows += CallRow(c.getString(0).orEmpty().filter { it.isDigit() || it in "+*#" }, c.getLong(1), kind.name, c.getLong(2))
+                val number = c.getString(0).orEmpty().filter { it.isDigit() || it in "+*#" }
+                rows += CallRow(number, c.getLong(1), kind.name, c.getLong(2))
+                // Oldest first, so the newest name of a number is the one that stays
+                val name = c.getString(4)?.trim().orEmpty()
+                if (name.isNotEmpty() && numberKey(number).isNotEmpty()) names[numberKey(number)] = name.take(60)
             }
         }
         dao.put(rows)
+        dao.phoneNames(names)
         settings.collected = now
     }
 
     private fun callsOf(from: LocalDate, to: LocalDate): Map<LocalDate, List<Call>> {
         val hours = settings.hours ?: Hours()
-        return dao.between(from.atStartOfDay().millis(), to.plusDays(2).atStartOfDay().millis()).map { it.call() }
+        return named(dao.between(from.atStartOfDay().millis(), to.plusDays(2).atStartOfDay().millis()))
             .groupBy { hours.dayOf(it.at) }.filterKeys { it in from..to }
+    }
+
+    private fun named(rows: List<CallRow>): List<Call> {
+        val names = dao.names().associate { it.number to it.name }
+        return rows.map { r -> r.call().let { it.copy(name = names[it.key].orEmpty()) } }
+    }
+
+    fun rename(number: String, name: String) = onWork { dao.rename(numberKey(number), name) }
+
+    /** The last work day that is over. */
+    private fun lastWhole(): LocalDate {
+        val now = LocalDateTime.now(RIYADH)
+        val day = today()
+        val end = settings.hours?.shifts(day, day)?.maxOfOrNull { it.end }
+        return if (end != null && end <= now) day else day.minusDays(1)
     }
 
     /** The work day that is running, or the last one. */
@@ -143,9 +165,9 @@ object Monitor {
         val hours = settings.hours ?: return
         if (!settings.linked || !canRead()) return
         val now = LocalDateTime.now(RIYADH)
-        val shifts = hours.shifts(now.toLocalDate().minusDays(2), now.toLocalDate()).filter { it.start <= now }
+        val shifts = hours.shifts(now.toLocalDate().minusDays(3), now.toLocalDate()).filter { it.start <= now }
         if (settings.alerts) for (s in shifts) {
-            val calls = dao.between(s.start.millis(), s.end.millis()).map { it.call() }
+            val calls = named(dao.between(s.start.millis(), s.end.millis()))
             for (run in streaks(calls, settings.streak)) {
                 val last = run.last().time
                 val age = System.currentTimeMillis() - last
@@ -156,7 +178,7 @@ object Monitor {
         if (settings.report) for ((date, day) in shifts.groupBy { it.date }) {
             // All shifts of the day, also one that has not begun yet
             val end = hours.shifts(date, date).maxOf { it.end }
-            val due = end.plusMinutes(settings.reportDelay.toLong())
+            val due = reportTime(end, settings.reportAt, settings.reportDelay)
             if (day.isEmpty() || now < due || now > due.plusHours(20) || end.millis() < settings.tellSince) continue
             if (dao.known("REPORT|$date") == 0) queue("REPORT|$date", settings.owners, day(date).document(), "calls-$date")
         }
@@ -185,8 +207,21 @@ object Monitor {
                 !canRead() -> say("لا أستطيع قراءة سجل المكالمات. افتح تطبيق مراقب الاتصالات واسمح به")
                 else -> {
                     collect()
-                    if (w.month != null) queue(key, listOf(m.from), month(w.month), "calls-${w.month}")
-                    else queue(key, listOf(m.from), day(w.day!!).document(), "calls-${w.day}")
+                    val to = listOf(m.from)
+                    val today = today()
+                    // As far back as calls are kept, to know who is new
+                    fun all() = callsOf(today.minusDays(90), today)
+                    when (w) {
+                        is Wanted.Day -> queue(key, to, day(w.date).document(), "calls-${w.date}")
+                        is Wanted.Month -> queue(key, to, month(w.month), "calls-${w.month}")
+                        is Wanted.Missed -> say(pendingText(day(w.date)))
+                        is Wanted.Name -> { dao.rename(numberKey(w.number), w.name); say("✅ حُفظ الاسم: ${w.name} - ${w.number}") }
+                        is Wanted.Who -> say(who(w.number, all()))
+                        Wanted.Peaks -> queue(key, to, peaksDocument(today.minusDays(29), today, callsOf(today.minusDays(29), today)), "peaks-$today")
+                        Wanted.Customers -> queue(key, to, customersDocument(today.minusDays(29), today, all()), "customers-$today")
+                        Wanted.Compare -> say(comparison(lastWhole(), all()))
+                        Wanted.Help -> say(HELP)
+                    }
                 }
             }
             heard.value = clock() + "، وتم تجهيز الرد"
@@ -198,7 +233,16 @@ object Monitor {
         send()
     }
 
-    private fun month(m: YearMonth) = monthDocument(m, callsOf(m.atDay(1), m.atEndOfMonth()))
+    private fun month(m: YearMonth) = monthDocument(m, callsOf(m.atDay(1).minusDays(90), m.atEndOfMonth()))
+
+    private fun who(number: String, all: Map<LocalDate, List<Call>>): String {
+        val calls = all.values.flatten().filter { it.key == numberKey(number) }.sortedBy { it.time }
+        val name = dao.name(numberKey(number))?.name
+        val last = calls.lastOrNull()
+        return "🔎 $number\nالاسم: ${name ?: "غير محفوظ"}\n" + (if (last == null) "لا توجد له مكالمات محفوظة"
+        else "الواردة منه: ${calls.count { it.kind != CallKind.OUTGOING }}، ولم يُرد: ${calls.count { it.unanswered }}\nآخر مكالمة: ${last.at.toLocalDate()} ${last.at.arabicClock()}") +
+            (if (name == null) truecallerPage(number)?.let { "\n\nابحث عنه في تروكولر:\n$it\nثم احفظه: سم $number الاسم" }.orEmpty() else "")
+    }
 
     fun sendToday() = onWork { collect(); queue("NOW|${System.currentTimeMillis()}", settings.owners, day(today()).document(), "calls-${today()}"); send() }
     fun sendTest() = onWork { dao.queue("TEST|${System.currentTimeMillis()}", settings.owners, "✅ رسالة تجريبية من مراقب الاتصالات. اكتب «تقرير» ويصلك تقرير اليوم.", null, System.currentTimeMillis()); send() }
@@ -249,8 +293,8 @@ object Monitor {
     /** Wake up for the daily report. */
     private fun scheduleEnd() {
         val now = LocalDateTime.now(RIYADH)
-        val at = settings.hours?.shifts(now.toLocalDate().minusDays(1), now.toLocalDate().plusDays(1))
-            ?.map { it.end.plusMinutes(settings.reportDelay.toLong()).plusSeconds(20) }?.filter { it > now }?.minOrNull()?.millis() ?: return
+        val at = settings.hours?.shifts(now.toLocalDate().minusDays(3), now.toLocalDate().plusDays(1))
+            ?.map { reportTime(it.end, settings.reportAt, settings.reportDelay).plusSeconds(20) }?.filter { it > now }?.minOrNull()?.millis() ?: return
         val alarms = context.getSystemService(AlarmManager::class.java)
         val intent = PendingIntent.getBroadcast(context, 1, Intent(context, WakeReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
         if (Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms()) try {

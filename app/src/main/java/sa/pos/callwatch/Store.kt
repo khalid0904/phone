@@ -2,12 +2,21 @@ package sa.pos.callwatch
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(primaryKeys = ["number", "time"], indices = [Index("time")])
 data class CallRow(val number: String, val time: Long, val kind: String, val duration: Long) {
     fun call() = Call(number, time, duration, CallKind.valueOf(kind))
 }
+
+/**
+ * The newest name of a number, by its last nine digits. [phoneName] is what the phone last called it, so that a name
+ * typed by hand stays until the phone's own one changes.
+ */
+@Entity
+data class NameRow(@PrimaryKey val number: String, val name: String, val phoneName: String)
 
 /** One WhatsApp message to one number. An empty [recipient] means nobody was set up at the time. */
 @Entity(indices = [Index("key", "recipient", unique = true)])
@@ -26,6 +35,17 @@ abstract class CallsDao {
     @Query("DELETE FROM CallRow WHERE time < :before") abstract fun trim(before: Long)
     @Delete abstract fun remove(rows: List<CallRow>)
 
+    @Upsert abstract fun put(n: NameRow)
+    @Query("SELECT * FROM NameRow") abstract fun names(): List<NameRow>
+    @Query("SELECT * FROM NameRow WHERE number = :key") abstract fun name(key: String): NameRow?
+    @Transaction
+    open fun phoneNames(found: Map<String, String>) {
+        val known = names().associateBy { it.number }
+        for ((key, name) in found) if (known[key]?.phoneName != name) put(NameRow(key, name, name))
+    }
+    @Transaction
+    open fun rename(key: String, name: String) = put(NameRow(key, name, name(key)?.phoneName.orEmpty()))
+
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract fun add(m: Message): Long
     @Query("SELECT COUNT(*) FROM Message WHERE `key` = :key") abstract fun known(key: String): Int
     /** Keys are stored once, so nothing is told twice. */
@@ -42,9 +62,16 @@ abstract class CallsDao {
     @Query("SELECT * FROM Message WHERE recipient != '' ORDER BY id DESC LIMIT 5") abstract fun messages(): Flow<List<Message>>
 }
 
-@Database(entities = [CallRow::class, Message::class], version = 1, exportSchema = false)
+@Database(entities = [CallRow::class, Message::class, NameRow::class], version = 2, exportSchema = false)
 abstract class CallsDb : RoomDatabase() {
     abstract fun dao(): CallsDao
+
+    companion object {
+        val FROM_1 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) =
+                db.execSQL("CREATE TABLE IF NOT EXISTS `NameRow` (`number` TEXT NOT NULL, `name` TEXT NOT NULL, `phoneName` TEXT NOT NULL, PRIMARY KEY(`number`))")
+        }
+    }
 }
 
 class Settings(context: Context) {
@@ -62,6 +89,8 @@ class Settings(context: Context) {
     var hoursSince get() = prefs.getLong("hoursSince", 0); set(v) = set("hoursSince", v)
     /** Up to when the call log was read, or 0 to read all of it. */
     var collected get() = prefs.getLong("collected", 0); set(v) = set("collected", v)
+    /** Names were first read in version 2 of the data, so all calls are read once more. */
+    fun readAgainOnce() { if (prefs.getInt("data", 1) < 2) { collected = 0; set("data", 2) } }
     /** Nothing that ended before this is told about. */
     var tellSince get() = prefs.getLong("tellSince", 0); set(v) = set("tellSince", v)
 
@@ -72,6 +101,10 @@ class Settings(context: Context) {
 
     var report get() = prefs.getBoolean("report", true); set(v) { if (v) tellSince = System.currentTimeMillis(); set("report", v) }
     var reportDelay get() = prefs.getInt("reportDelay", 5); set(v) = set("reportDelay", v)
+    /** The minute of the day at which the report goes out, or null for [reportDelay]. */
+    var reportAt: Int?
+        get() = prefs.getInt("reportAt", -1).takeIf { it >= 0 }
+        set(v) = set("reportAt", v ?: -1)
     var alerts get() = prefs.getBoolean("alerts", true); set(v) { if (v) tellSince = System.currentTimeMillis(); set("alerts", v) }
     var streak get() = prefs.getInt("streak", 2); set(v) { tellSince = System.currentTimeMillis(); set("streak", v) }
     /** Keep the phone's processor on, so that a request is answered at once. */
