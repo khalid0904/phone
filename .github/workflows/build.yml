@@ -4,7 +4,7 @@ on:
     paths-ignore: ['**.md']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write # to publish the release
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -43,3 +43,15 @@ jobs:
         run: $(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with: { name: CallWatch-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+      # Only a build with the real key, because any other could not update an installed app.
+      - name: Publish the release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          [ -n "$SIGNING_KEY" ] || { echo "::warning::Not signed with the real key, so not published."; exit 0; }
+          version=$(sed -n "s/.*versionName '\(.*\)'.*/\1/p" app/build.gradle)
+          cp app/build/outputs/apk/debug/app-debug.apk CallWatch.apk
+          gh release create "v$version-$GITHUB_RUN_NUMBER" CallWatch.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "مراقب الاتصالات $version" --notes "نزّل ملف CallWatch.apk وثبّته. ينزل فوق النسخة السابقة وتبقى البيانات."
