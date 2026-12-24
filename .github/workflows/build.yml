@@ -37,5 +37,7 @@ jobs:
             echo "::warning::No SIGNING_KEY secret. This APK cannot update an installed one."
           fi
           gradle testDebugUnitTest assembleDebug
+      - name: Show who signed it
+        run: $(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with: { name: CallWatch-apk, path: app/build/outputs/apk/debug/app-debug.apk }
